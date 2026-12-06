@@ -16,6 +16,13 @@ kotlin {
                 implementation(libs.serialization.json)
             }
         }
+        commonTest {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation(libs.coroutines.test)
+                implementation(libs.ktor.client.mock)
+            }
+        }
         androidMain {
             dependencies {
                 implementation(libs.ktor.client.okhttp)

@@ -30,10 +30,19 @@ async function recordImportEvent(uid: string): Promise<void> {
   });
 }
 
+export function normalizeRecipeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:[/:?#]|$)/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
 export async function runExtractRecipe(uid: string, url: string): Promise<ExtractedRecipe> {
   await checkRateLimit(uid);
 
-  const validated = await validateUrl(url);
+  const validated = await validateUrl(normalizeRecipeUrl(url));
   const { html, finalUrl } = await fetchHtml(validated);
   const result = parseRecipeFromHtml(html, finalUrl);
 
