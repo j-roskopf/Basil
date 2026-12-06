@@ -9,9 +9,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Client-side HTML recipe extraction (JSON-LD first).
@@ -21,7 +18,7 @@ public object HtmlRecipeParser {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private val ldJsonRegex = Regex(
-        pattern = """<script[^>]*type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>""",
+        pattern = """<script\b[^>]*\btype\s*=\s*(?:["']application/ld\+json[^"']*["']|application/ld\+json(?=[\s>]))[^>]*>([\s\S]*?)</script>""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -29,18 +26,29 @@ public object HtmlRecipeParser {
         val sample = html.take(4_000)
         return sample.contains("Enable JavaScript and cookies to continue", ignoreCase = true) ||
             sample.contains("cf-browser-verification", ignoreCase = true) ||
-            sample.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
-            (sample.contains("captcha", ignoreCase = true) && sample.length < 8_000)
+            Regex("""Attention Required!\s*\|\s*Cloudflare""", RegexOption.IGNORE_CASE).containsMatchIn(sample) ||
+            (Regex("""<title>\s*Just a moment\.\.\.\s*</title>""", RegexOption.IGNORE_CASE).containsMatchIn(sample) && html.length < 30_000) ||
+            (sample.contains("challenges.cloudflare.com", ignoreCase = true) && html.length < 30_000) ||
+            (sample.contains("captcha", ignoreCase = true) && html.length < 8_000)
     }
 
     public fun parse(html: String, sourceUrl: String = ""): ExtractedRecipe {
         val jsonLd = extractJsonLd(html)
+        val microdata = extractMicrodata(html)
         val card = extractRecipeCard(html)
-        val structured = bestPartial(jsonLd, card)
-        val ingredients = structured?.ingredients.orEmpty()
-        val steps = structured?.steps.orEmpty()
+        val heuristic = heuristicExtract(html)
+        val structured = bestPartial(jsonLd, microdata, card)
+        val ingredients = structured?.ingredients?.takeIf { it.isNotEmpty() }
+            ?: microdata?.ingredients?.takeIf { it.isNotEmpty() }
+            ?: card?.ingredients?.takeIf { it.isNotEmpty() }
+            ?: heuristic.ingredients
+        val steps = structured?.steps?.takeIf { it.isNotEmpty() }
+            ?: microdata?.steps?.takeIf { it.isNotEmpty() }
+            ?: card?.steps?.takeIf { it.isNotEmpty() }
+            ?: heuristic.steps
         val title = decodeHtmlEntities(
             structured?.title
+                ?: card?.title
                 ?: meta(html, "og:title")
                 ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
                     .find(html)?.groupValues?.get(1)?.trim(),
@@ -86,16 +94,31 @@ public object HtmlRecipeParser {
 
     private fun extractJsonLd(html: String): Partial? {
         for (match in ldJsonRegex.findAll(html)) {
-            val body = match.groupValues[1].trim()
+            val body = cleanJsonLdPayload(match.groupValues[1])
             if (body.isBlank()) continue
-            runCatching {
-                val element = json.parseToJsonElement(body)
-                val recipe = findRecipeNode(element) ?: return@runCatching null
-                return recipeToPartial(recipe)
-            }
+            val parsed = runCatching { json.parseToJsonElement(body) }
+                .recoverCatching {
+                    json.parseToJsonElement(body.replace(Regex("""[\u0000-\u0019]+"""), " "))
+                }
+                .getOrNull() ?: continue
+            val recipe = findRecipeNode(parsed) ?: continue
+            return recipeToPartial(recipe)
         }
         return null
     }
+
+    private fun cleanJsonLdPayload(raw: String): String =
+        raw.trim()
+            .removePrefix("<!--")
+            .removeSuffix("-->")
+            .trim()
+            .removePrefix("/*<![CDATA[*/")
+            .removePrefix("//<![CDATA[")
+            .removePrefix("<![CDATA[")
+            .removeSuffix("/*]]>*/")
+            .removeSuffix("//]]>")
+            .removeSuffix("]]>")
+            .trim()
 
     private fun findRecipeNode(element: JsonElement): JsonObject? {
         when (element) {
@@ -109,24 +132,38 @@ public object HtmlRecipeParser {
                 element["@graph"]?.let { graph ->
                     findRecipeNode(graph)?.let { return it }
                 }
+                element["mainEntity"]?.let { mainEntity ->
+                    findRecipeNode(mainEntity)?.let { return it }
+                }
             }
             else -> Unit
         }
         return null
     }
 
-    private fun isRecipeType(type: JsonElement?): Boolean = when (type) {
-        is JsonPrimitive -> type.contentOrNull == "Recipe"
-        is JsonArray -> type.any { it is JsonPrimitive && it.contentOrNull == "Recipe" }
-        else -> false
+    private fun isRecipeType(type: JsonElement?): Boolean {
+        fun matches(value: String?): Boolean =
+            value != null && (value == "Recipe" || value.endsWith("/Recipe") || value.endsWith(":Recipe"))
+        return when (type) {
+            is JsonPrimitive -> matches(type.contentOrNull)
+            is JsonArray -> type.any { it is JsonPrimitive && matches(it.contentOrNull) }
+            else -> false
+        }
     }
 
+    private fun cleanStepText(raw: String): String =
+        if (Regex("""<[a-z][\s\S]*>""", RegexOption.IGNORE_CASE).containsMatchIn(raw)) {
+            stripTags(raw)
+        } else {
+            decodeHtmlEntitiesOrEmpty(raw)
+        }
+
     private fun recipeToPartial(recipe: JsonObject): Partial {
-        val ingredients = recipe["recipeIngredient"].asStringList()
+        val ingredients = recipe["recipeIngredient"].asStringList().map(::cleanStepText).filter { it.isNotBlank() }
         val steps = mutableListOf<RecipeStep>()
         when (val instructions = recipe["recipeInstructions"]) {
             is JsonArray -> instructions.forEach { appendInstruction(it, steps) }
-            is JsonPrimitive -> instructions.contentOrNull?.let {
+            is JsonPrimitive -> instructions.contentOrNull?.let(::cleanStepText)?.takeIf { it.isNotBlank() }?.let {
                 steps += RecipeStep(it, parseStepMinutes(it))
             }
             is JsonObject -> appendInstruction(instructions, steps)
@@ -134,7 +171,7 @@ public object HtmlRecipeParser {
         }
         return Partial(
             title = recipe.string("name") ?: recipe.string("headline"),
-            description = recipe.string("description"),
+            description = recipe.string("description")?.let(::cleanStepText),
             imageUrl = resolveImageUrl(recipe["image"]),
             servings = parseYield(recipe["recipeYield"]),
             prepMinutes = parseIsoDuration(recipe.string("prepTime")),
@@ -146,7 +183,7 @@ public object HtmlRecipeParser {
 
     private fun appendInstruction(element: JsonElement, out: MutableList<RecipeStep>) {
         when (element) {
-            is JsonPrimitive -> element.contentOrNull?.takeIf { it.isNotBlank() }?.let {
+            is JsonPrimitive -> element.contentOrNull?.let(::cleanStepText)?.takeIf { it.isNotBlank() }?.let {
                 out += RecipeStep(it, parseStepMinutes(it))
             }
             is JsonObject -> {
@@ -157,11 +194,11 @@ public object HtmlRecipeParser {
                     else -> false
                 }
                 if (isSection) {
-                    element["itemListElement"]?.jsonArrayOrNull()?.forEach { appendInstruction(it, out) }
+                    element["itemListElement"]?.let { appendInstruction(it, out) }
                 } else {
-                    val text = element.string("text") ?: element.string("name")
+                    val text = (element.string("text") ?: element.string("name"))?.let(::cleanStepText)
                     if (!text.isNullOrBlank()) out += RecipeStep(text, parseStepMinutes(text))
-                    element["itemListElement"]?.jsonArrayOrNull()?.forEach { appendInstruction(it, out) }
+                    element["itemListElement"]?.let { appendInstruction(it, out) }
                 }
             }
             is JsonArray -> element.forEach { appendInstruction(it, out) }
@@ -210,7 +247,7 @@ public object HtmlRecipeParser {
     /** Jetpack / h-recipe style cards (Smitten Kitchen, etc.). */
     private fun extractRecipeCard(html: String): Partial? {
         val ingredientRegex = Regex(
-            """<(?:li|span|div)[^>]+(?:itemprop=["']recipeIngredient["']|jetpack-recipe-ingredient|p-ingredient)[^>]*>([\s\S]*?)</(?:li|span|div)>""",
+            """<(?:li|span|div)[^>]+(?:itemprop\s*=\s*(?:["']recipeIngredient["']|recipeIngredient(?=[\s>]))|jetpack-recipe-ingredient|p-ingredient)[^>]*>([\s\S]*?)</(?:li|span|div)>""",
             RegexOption.IGNORE_CASE,
         )
         val ingredients = ingredientRegex.findAll(html)
@@ -231,17 +268,81 @@ public object HtmlRecipeParser {
         val title = Regex(
             """<(?:h1|h2|h3)[^>]+(?:jetpack-recipe-title|p-name)[^>]*>([\s\S]*?)</(?:h1|h2|h3)>""",
             RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.get(1)?.let(::stripTags)
+        ).find(html)?.groupValues?.get(1)?.let(::stripTags)?.takeIf { it.isNotBlank() }
             ?: Regex(
-                """<[^>]+itemprop=["']name["'][^>]*>([\s\S]*?)</[^>]+>""",
+                """<[^>]+itemprop\s*=\s*(?:["']name["']|name(?=[\s>]))[^>]*>([\s\S]*?)</[^>]+>""",
                 RegexOption.IGNORE_CASE,
-            ).find(html)?.groupValues?.get(1)?.let(::stripTags)
+            ).find(html)?.groupValues?.get(1)?.let(::stripTags)?.takeIf { it.isNotBlank() }
 
         return Partial(
             title = title,
             ingredients = ingredients,
             steps = steps,
         )
+    }
+
+    private fun extractMicrodata(html: String): Partial? {
+        val ingredients = Regex(
+            """<[^>]+itemprop\s*=\s*(?:["']recipeIngredient["']|recipeIngredient(?=[\s>]))[^>]*>([\s\S]*?)</[^>]+>""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html)
+            .map { stripTags(it.groupValues[1]) }
+            .filter { it.isNotBlank() }
+            .toList()
+
+        var steps = Regex(
+            """<[^>]+itemprop\s*=\s*(?:["']recipeInstructions["']|recipeInstructions(?=[\s>]))[^>]*>([\s\S]*?)</[^>]+>""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html)
+            .map { stripTags(it.groupValues[1]) }
+            .filter { it.isNotBlank() }
+            .map { RecipeStep(it, parseStepMinutes(it)) }
+            .toList()
+
+        if (steps.isEmpty()) {
+            val card = extractRecipeCard(html)
+            if (!card?.steps.isNullOrEmpty()) {
+                steps = card.steps
+            }
+        }
+
+        if (ingredients.isEmpty() && steps.isEmpty()) return null
+
+        val title = Regex(
+            """<[^>]+itemprop\s*=\s*(?:["']name["']|name(?=[\s>]))[^>]*>([\s\S]*?)</[^>]+>""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.get(1)?.let(::stripTags)?.takeIf { it.isNotBlank() }
+        val description = Regex(
+            """<[^>]+itemprop\s*=\s*(?:["']description["']|description(?=[\s>]))[^>]*>([\s\S]*?)</[^>]+>""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.get(1)?.let(::stripTags)?.takeIf { it.isNotBlank() }
+
+        return Partial(
+            title = title,
+            description = description,
+            ingredients = ingredients,
+            steps = steps,
+        )
+    }
+
+    private fun heuristicExtract(html: String): Partial {
+        val listRegex = Regex("""<(?:ul|ol)[^>]*>([\s\S]*?)</(?:ul|ol)>""", RegexOption.IGNORE_CASE)
+        val liRegex = Regex("""<li[^>]*>([\s\S]*?)</li>""", RegexOption.IGNORE_CASE)
+        val ingredientKeyword = Regex("ingredient", RegexOption.IGNORE_CASE)
+        val stepKeyword = Regex("instruction|method|direction|step", RegexOption.IGNORE_CASE)
+        val lists = listRegex.findAll(html).toList()
+
+        fun extractItems(block: String): List<String> =
+            liRegex.findAll(block).map { stripTags(it.groupValues[1]) }.filter { it.isNotBlank() }.toList()
+
+        val ingredients = lists
+            .filter { ingredientKeyword.containsMatchIn(it.value) }
+            .flatMap { extractItems(it.groupValues[1]) }
+        val steps = lists
+            .filter { stepKeyword.containsMatchIn(it.value) }
+            .flatMap { extractItems(it.groupValues[1]) }
+            .map { RecipeStep(it, parseStepMinutes(it)) }
+        return Partial(ingredients = ingredients, steps = steps)
     }
 
     private fun stepsFromProseHtml(blockHtml: String): List<RecipeStep> {
@@ -288,26 +389,42 @@ public object HtmlRecipeParser {
             html
                 .replace(Regex("""<[^>]+>"""), " ")
                 .replace(Regex("""\s+"""), " ")
+                .replace(Regex("""\s+([.,;:!?])"""), "$1")
                 .trim(),
         )
 
     private fun decodeHtmlEntities(value: String?): String? =
-        value?.let(::decodeHtmlEntitiesOrEmpty)
+        value?.let(::decodeHtmlEntitiesOrEmpty)?.takeIf { it.isNotBlank() }
 
     private fun decodeHtmlEntitiesOrEmpty(value: String): String =
         value
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
+            .replace("&#039;", "'")
             .replace("&#39;", "'")
             .replace("&apos;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&ndash;", "–")
+            .replace("&mdash;", "—")
+            .replace("&rsquo;", "’")
+            .replace("&lsquo;", "‘")
+            .replace("&ldquo;", "“")
+            .replace("&rdquo;", "”")
+            .replace("&frac12;", "½")
+            .replace("&frac14;", "¼")
+            .replace("&frac34;", "¾")
+            .replace("&deg;", "°")
+            .replace("&times;", "×")
             .replace(Regex("""&#(\d+);""")) { m ->
                 m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
             }
             .replace(Regex("""&#x([0-9a-fA-F]+);""")) { m ->
                 m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
             }
+            .replace('\u00a0', ' ')
+            .trim()
 
     public fun parseStepMinutes(text: String): Int? {
         if (Regex("overnight", RegexOption.IGNORE_CASE).containsMatchIn(text)) return null
@@ -322,15 +439,23 @@ public object HtmlRecipeParser {
     }
 
     private fun meta(html: String, prop: String): String? {
-        val og = Regex(
-            """<meta[^>]+property=["']${Regex.escape(prop)}["'][^>]+content=(["'])([\s\S]*?)\1""",
-            RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.get(2)
-        if (og != null) return og
-        return Regex(
-            """<meta[^>]+name=["']${Regex.escape(prop)}["'][^>]+content=(["'])([\s\S]*?)\1""",
-            RegexOption.IGNORE_CASE,
-        ).find(html)?.groupValues?.get(2)
+        val escaped = Regex.escape(prop)
+        val patterns = listOf(
+            Regex(
+                """<meta\b[^>]*\b(?:property|name)\s*=\s*(?:["']$escaped["']|$escaped(?=[\s>]))[^>]*\bcontent\s*=\s*(?:(["'])([\s\S]*?)\1|([^\s>]+))""",
+                RegexOption.IGNORE_CASE,
+            ),
+            Regex(
+                """<meta\b[^>]*\bcontent\s*=\s*(?:(["'])([\s\S]*?)\1|([^\s>]+))[^>]*\b(?:property|name)\s*=\s*(?:["']$escaped["']|$escaped(?=[\s>]))""",
+                RegexOption.IGNORE_CASE,
+            ),
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(html) ?: continue
+            val value = match.groupValues[2].ifEmpty { match.groupValues[3] }
+            if (value.isNotEmpty()) return value
+        }
+        return null
     }
 
     private fun JsonObject.string(key: String): String? =
@@ -341,6 +466,4 @@ public object HtmlRecipeParser {
         is JsonPrimitive -> contentOrNull?.takeIf(String::isNotBlank)?.let { listOf(it) }.orEmpty()
         else -> emptyList()
     }
-
-    private fun JsonElement.jsonArrayOrNull(): JsonArray? = this as? JsonArray
 }

@@ -108,4 +108,75 @@ class HtmlRecipeParserTest {
         val recipe = HtmlRecipeParser.parse(html)
         assertEquals("The Food Lab's Cookies", recipe.title)
     }
+
+    @Test
+    fun doesNotFalsePositiveBotChallengeOnLargePageWithRecaptchaCss() {
+        val html = buildString {
+            append("<!doctype html><html><head><style>.grecaptcha-badge{display:none}</style></head><body>")
+            repeat(600) { append("<p>Delicious pasta recipe content.</p>") }
+            append("</body></html>")
+        }
+        assertTrue(html.length > 8_000)
+        assertEquals(false, HtmlRecipeParser.looksLikeBotChallenge(html))
+    }
+
+    @Test
+    fun detectsCloudflareJustAMomentChallenge() {
+        val html = """<!DOCTYPE html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/turnstile"></script></head></html>"""
+        assertTrue(HtmlRecipeParser.looksLikeBotChallenge(html))
+    }
+
+    @Test
+    fun parsesMinifiedUnquotedJsonLdAndDecodesNbspAndEntities() {
+        val html = """
+            <!doctype html><html><head>
+            <meta content="https://example.com/orzo.jpg" property=og:image>
+            <script type=application/ld+json class=yoast-schema-graph>
+            {
+              "@context":"https://schema.org",
+              "@graph":[
+                {"@type":"WebPage"},
+                {
+                  "@type":"Recipe",
+                  "name":"Sun-Dried Tomato &amp; Spinach Orzo",
+                  "recipeIngredient":["12 oz chicken sausage","1&frac12; Tbsp olive oil"],
+                  "recipeInstructions":[
+                    {"@type":"HowToStep","text":"&nbsp;Brown sausage for 5 minutes."},
+                    {"@type":"HowToStep","text":"<p>Simmer <b>6 to 8 minutes</b> at 350&deg;F.</p>"}
+                  ]
+                }
+              ]
+            }
+            </script>
+            </head><body></body></html>
+        """.trimIndent()
+
+        val recipe = HtmlRecipeParser.parse(html, "https://thenaturalnurturer.com/spinach-sun-dried-tomato-orzo-with-sausage/")
+        assertEquals(ExtractionConfidence.FULL, recipe.confidence)
+        assertEquals("Sun-Dried Tomato & Spinach Orzo", recipe.title)
+        assertEquals("https://example.com/orzo.jpg", recipe.imageUrl)
+        assertEquals(listOf("12 oz chicken sausage", "1½ Tbsp olive oil"), recipe.ingredients)
+        assertEquals(2, recipe.steps.size)
+        assertEquals("Brown sausage for 5 minutes.", recipe.steps[0].text)
+        assertEquals(5, recipe.steps[0].minutes)
+        assertEquals("Simmer 6 to 8 minutes at 350°F.", recipe.steps[1].text)
+        assertEquals(8, recipe.steps[1].minutes)
+    }
+
+    @Test
+    fun fallsBackToMicrodataAndHeuristicListsOnDevice() {
+        val html = """
+            <html><head><title>Grandma's Bread</title></head><body>
+            <ul class="ingredients"><li>2 cups flour</li><li>1 tsp salt</li></ul>
+            <ol class="instructions"><li>Mix well.</li><li>Bake 30 minutes.</li></ol>
+            </body></html>
+        """.trimIndent()
+
+        val recipe = HtmlRecipeParser.parse(html)
+        assertEquals(ExtractionConfidence.FULL, recipe.confidence)
+        assertEquals("Grandma's Bread", recipe.title)
+        assertEquals(listOf("2 cups flour", "1 tsp salt"), recipe.ingredients)
+        assertEquals(2, recipe.steps.size)
+        assertEquals(30, recipe.steps[1].minutes)
+    }
 }

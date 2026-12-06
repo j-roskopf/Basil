@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { extractJsonLd, extractMicrodata, heuristicExtract, parseRecipeFromHtml, parseStepMinutes } from "./parse";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  extractJsonLd,
+  extractMicrodata,
+  fetchHtml,
+  heuristicExtract,
+  looksLikeBotChallenge,
+  parseRecipeFromHtml,
+  parseStepMinutes,
+} from "./parse";
+import { normalizeRecipeUrl } from "./extractRecipe";
 import { loadFixture } from "./fixtures";
 
 describe("parseStepMinutes", () => {
@@ -173,5 +182,93 @@ describe("fixture: allrecipes-pancakes — ImageObject + dual @type", () => {
     expect(recipe.prepMinutes).toBe(5);
     expect(recipe.cookMinutes).toBe(15);
     expect(recipe.servings).toBe(8);
+  });
+});
+
+describe("looksLikeBotChallenge", () => {
+  it("does not false-positive on full recipe pages mentioning recaptcha in head", () => {
+    const html =
+      "<!doctype html><html><head><style>.grecaptcha-badge{display:none}</style></head><body>" +
+      "<p>Recipe content</p>".repeat(600) +
+      "</body></html>";
+    expect(html.length).toBeGreaterThan(8_000);
+    expect(looksLikeBotChallenge(html)).toBe(false);
+  });
+
+  it("detects small captcha and Cloudflare challenge pages", () => {
+    expect(looksLikeBotChallenge("<html><body>Please solve the captcha</body></html>")).toBe(true);
+    expect(
+      looksLikeBotChallenge(
+        '<!DOCTYPE html><html><head><title>Just a moment...</title><script src="https://challenges.cloudflare.com/turnstile"></script></head></html>',
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("minified HTML and JSON-LD edge cases", () => {
+  it("parses unquoted type=application/ld+json and meta tags", () => {
+    const html = `<!doctype html><html><head>
+      <meta content="https://example.com/broccoli.jpg" property=og:image>
+      <script type=application/ld+json class=yoast-schema-graph>
+      {"@context":"https://schema.org","@graph":[{"@type":"WebPage"},{"@type":"Recipe","name":"Roasted Broccoli","recipeIngredient":["12 oz broccoli","1 tbsp olive oil"],"recipeInstructions":[{"@type":"HowToStep","text":"&nbsp;Roast 20 minutes at 400&deg;F."}]}]}
+      </script>
+    </head><body></body></html>`;
+    const recipe = parseRecipeFromHtml(html, "https://www.loveandlemons.com/roasted-broccoli/");
+    expect(recipe.confidence).toBe("FULL");
+    expect(recipe.title).toBe("Roasted Broccoli");
+    expect(recipe.imageUrl).toBe("https://example.com/broccoli.jpg");
+    expect(recipe.ingredients).toEqual(["12 oz broccoli", "1 tbsp olive oil"]);
+    expect(recipe.steps).toEqual([{ text: "Roast 20 minutes at 400°F.", minutes: 20 }]);
+  });
+
+  it("handles single-string recipeInstructions and HTML inside step text", () => {
+    const html = `<html><head><script type="application/ld+json">
+      {"@type":"Recipe","name":"Quick Toast","recipeIngredient":"2 slices bread","recipeInstructions":"<p>Toast for <b>3 minutes</b>.</p>"}
+    </script></head></html>`;
+    const recipe = parseRecipeFromHtml(html);
+    expect(recipe.confidence).toBe("FULL");
+    expect(recipe.ingredients).toEqual(["2 slices bread"]);
+    expect(recipe.steps).toEqual([{ text: "Toast for 3 minutes.", minutes: 3 }]);
+  });
+});
+
+describe("normalizeRecipeUrl", () => {
+  it("prepends https:// for bare domains and preserves explicit schemes", () => {
+    expect(normalizeRecipeUrl("  thenaturalnurturer.com/spinach-orzo/  ")).toBe(
+      "https://thenaturalnurturer.com/spinach-orzo/",
+    );
+    expect(normalizeRecipeUrl("https://example.com/a")).toBe("https://example.com/a");
+    expect(normalizeRecipeUrl("file:///etc/passwd")).toBe("file:///etc/passwd");
+  });
+});
+
+describe("fetchHtml user-agent strategy", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("uses honest Basil user-agent first and retries with Safari fallback on HTTP 520", async () => {
+    const seenUserAgents: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenUserAgents.push(headers["User-Agent"] ?? "");
+      if (seenUserAgents.length === 1) {
+        return new Response("Cloudflare 520", {
+          status: 520,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return new Response("<html><head><title>Orzo</title></head><body>Recipe</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    });
+
+    const result = await fetchHtml(new URL("https://example.com/orzo"));
+    expect(result.html).toContain("Orzo");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(seenUserAgents[0]).toMatch(/^Basil\//);
+    expect(seenUserAgents[0]).not.toContain("Chrome/122");
+    expect(seenUserAgents[1]).toContain("Safari/");
   });
 });

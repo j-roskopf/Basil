@@ -17,8 +17,13 @@ export type ExtractedRecipe = {
   rawText?: string | null;
 };
 
-const MAX_REDIRECTS = 3;
-const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const MAX_BYTES = 5 * 1024 * 1024;
+const APP_UA = "Basil/1.0 (+https://basil.joetr.com)";
+const FALLBACK_BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+const USER_AGENTS = [APP_UA, FALLBACK_BROWSER_UA] as const;
+const RETRYABLE_FETCH_STATUSES = new Set([403, 406, 429, 503, 520, 521, 522, 525]);
 
 export function parseStepMinutes(text: string): number | null {
   if (/overnight/i.test(text)) return null;
@@ -60,20 +65,28 @@ export async function validateUrl(raw: string): Promise<URL> {
   return url;
 }
 
-const BROWSER_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-
 export function looksLikeBotChallenge(html: string): boolean {
   const sample = html.slice(0, 4_000);
   return (
     /Enable JavaScript and cookies to continue/i.test(sample) ||
     /cf-browser-verification/i.test(sample) ||
-    /Attention Required! \| Cloudflare/i.test(sample) ||
-    (/captcha/i.test(sample) && sample.length < 8_000)
+    /Attention Required!\s*\|\s*Cloudflare/i.test(sample) ||
+    (/<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(sample) && html.length < 30_000) ||
+    (/challenges\.cloudflare\.com/i.test(sample) && html.length < 30_000) ||
+    (/captcha/i.test(sample) && html.length < 8_000)
   );
 }
 
-export async function fetchHtml(url: URL): Promise<{ html: string; finalUrl: string }> {
+class RetryableFetchError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+async function fetchHtmlWithUserAgent(
+  url: URL,
+  userAgent: string,
+): Promise<{ html: string; finalUrl: string }> {
   let current = url;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const controller = new AbortController();
@@ -84,8 +97,8 @@ export async function fetchHtml(url: URL): Promise<{ html: string; finalUrl: str
         redirect: "manual",
         signal: controller.signal,
         headers: {
-          "User-Agent": BROWSER_UA,
-          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+          "User-Agent": userAgent,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
         },
       });
@@ -100,19 +113,40 @@ export async function fetchHtml(url: URL): Promise<{ html: string; finalUrl: str
       continue;
     }
     if (res.status >= 400) {
-      throw new Error(`Fetch failed with HTTP ${res.status}`);
+      const msg = `Fetch failed with HTTP ${res.status}`;
+      if (RETRYABLE_FETCH_STATUSES.has(res.status)) {
+        throw new RetryableFetchError(msg);
+      }
+      throw new Error(msg);
     }
-    const type = res.headers.get("content-type") ?? "";
-    if (!type.includes("text/html")) throw new Error("Not HTML");
+    const type = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (type && !type.includes("text/html") && !type.includes("application/xhtml+xml")) {
+      throw new Error("Not HTML");
+    }
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf.byteLength > MAX_BYTES) throw new Error("Too large");
     const html = new TextDecoder().decode(buf);
     if (looksLikeBotChallenge(html)) {
-      throw new Error("This site blocked automatic import.");
+      throw new RetryableFetchError("This site blocked automatic import.");
     }
     return { html, finalUrl: current.toString() };
   }
   throw new Error("Too many redirects");
+}
+
+export async function fetchHtml(url: URL): Promise<{ html: string; finalUrl: string }> {
+  let lastError: unknown;
+  for (let i = 0; i < USER_AGENTS.length; i++) {
+    try {
+      return await fetchHtmlWithUserAgent(url, USER_AGENTS[i]);
+    } catch (err) {
+      lastError = err;
+      if (!(err instanceof RetryableFetchError) || i === USER_AGENTS.length - 1) {
+        throw err;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Fetch failed");
 }
 
 function decodeHtmlEntities(text: string): string {
@@ -123,13 +157,32 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#039;/g, "'")
     .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&ndash;/g, "–")
+    .replace(/&mdash;/g, "—")
+    .replace(/&rsquo;/g, "’")
+    .replace(/&lsquo;/g, "‘")
+    .replace(/&ldquo;/g, "“")
+    .replace(/&rdquo;/g, "”")
+    .replace(/&frac12;/g, "½")
+    .replace(/&frac14;/g, "¼")
+    .replace(/&frac34;/g, "¾")
+    .replace(/&deg;/g, "°")
+    .replace(/&times;/g, "×")
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
     .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/&nbsp;/g, " ");
+    .replace(/\u00a0/g, " ")
+    .trim();
 }
 
 function stripTags(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+  return decodeHtmlEntities(
+    html
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/\s+([.,;:!?])/g, "$1")
+      .trim(),
+  );
 }
 
 function resolveImageUrl(image: unknown): string | undefined {
@@ -190,29 +243,116 @@ function parseYield(value: unknown): number | undefined {
   return undefined;
 }
 
+function parseJsonLdPayload(raw: string): unknown {
+  const trimmed = raw
+    .trim()
+    .replace(/^<!--/, "")
+    .replace(/-->$/, "")
+    .replace(/^\/\*<!\[CDATA\[\*\//, "")
+    .replace(/^\/\/<!\[CDATA\[/, "")
+    .replace(/^<!\[CDATA\[/, "")
+    .replace(/\/\*\]\]>\*\/$/, "")
+    .replace(/\/\/\]\]>$/, "")
+    .replace(/\]\]>$/, "")
+    .trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return JSON.parse(trimmed.replace(/[\u0000-\u0019]+/g, " "));
+  }
+}
+
+function isRecipeType(type: unknown): boolean {
+  const matches = (v: unknown): boolean =>
+    typeof v === "string" && (v === "Recipe" || v.endsWith("/Recipe") || v.endsWith(":Recipe"));
+  if (Array.isArray(type)) return type.some(matches);
+  return matches(type);
+}
+
+function findRecipeNode(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findRecipeNode(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  if (isRecipeType(obj["@type"])) return obj;
+  if (obj["@graph"]) {
+    const found = findRecipeNode(obj["@graph"]);
+    if (found) return found;
+  }
+  if (obj.mainEntity) {
+    const found = findRecipeNode(obj.mainEntity);
+    if (found) return found;
+  }
+  return null;
+}
+
+function cleanStepText(raw: string): string {
+  return /<[a-z][\s\S]*>/i.test(raw) ? stripTags(raw) : decodeHtmlEntities(raw);
+}
+
+function collectIngredients(value: unknown): string[] {
+  if (typeof value === "string") {
+    const cleaned = cleanStepText(value);
+    return cleaned ? [cleaned] : [];
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === "string" ? cleanStepText(item) : cleanStepText(String(item ?? ""))))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function collectInstructions(value: unknown, out: RecipeStep[]): void {
+  if (!value) return;
+  if (typeof value === "string") {
+    const text = cleanStepText(value);
+    if (text) out.push({ text, minutes: parseStepMinutes(text) });
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectInstructions(item, out);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const type = obj["@type"];
+    const isSection =
+      type === "HowToSection" || (Array.isArray(type) && type.includes("HowToSection"));
+    if (isSection) {
+      collectInstructions(obj.itemListElement, out);
+      return;
+    }
+    const rawText = typeof obj.text === "string" ? obj.text : typeof obj.name === "string" ? obj.name : "";
+    const text = rawText ? cleanStepText(rawText) : "";
+    if (text) out.push({ text, minutes: parseStepMinutes(text) });
+    if (obj.itemListElement) {
+      collectInstructions(obj.itemListElement, out);
+    }
+  }
+}
+
 export function extractJsonLd(html: string): Partial<ExtractedRecipe> | null {
-  const scripts = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+  const scripts = [
+    ...html.matchAll(
+      /<script\b[^>]*\btype\s*=\s*(?:["']application\/ld\+json[^"']*["']|application\/ld\+json(?=[\s>]))[^>]*>([\s\S]*?)<\/script>/gi,
+    ),
+  ];
   for (const [, body] of scripts) {
     try {
-      const data = JSON.parse(body);
-      const nodes = Array.isArray(data) ? data : data["@graph"] ?? [data];
-      const recipe = nodes.find((n: Record<string, unknown>) =>
-        n["@type"] === "Recipe" || (Array.isArray(n["@type"]) && n["@type"].includes("Recipe"))
-      );
+      const data = parseJsonLdPayload(body);
+      const recipe = findRecipeNode(data);
       if (!recipe) continue;
-      const ingredients = (recipe.recipeIngredient ?? []).map(String);
-      const instructions = recipe.recipeInstructions ?? [];
+      const ingredients = collectIngredients(recipe.recipeIngredient);
       const steps: RecipeStep[] = [];
-      for (const item of instructions) {
-        if (typeof item === "string") steps.push({ text: item, minutes: parseStepMinutes(item) });
-        else if (item?.text) steps.push({ text: String(item.text), minutes: parseStepMinutes(String(item.text)) });
-        else if (item?.itemListElement) {
-          for (const sub of item.itemListElement) {
-            const text = String(sub.text ?? sub.name ?? "");
-            if (text) steps.push({ text, minutes: parseStepMinutes(text) });
-          }
-        }
-      }
+      collectInstructions(recipe.recipeInstructions, steps);
       return {
         confidence: "FULL",
         title: recipe.name
@@ -220,13 +360,13 @@ export function extractJsonLd(html: string): Partial<ExtractedRecipe> | null {
           : recipe.headline
             ? decodeHtmlEntities(String(recipe.headline))
             : undefined,
-        description: recipe.description ? decodeHtmlEntities(String(recipe.description)) : undefined,
+        description: recipe.description ? cleanStepText(String(recipe.description)) : undefined,
         imageUrl: resolveImageUrl(recipe.image),
         servings: parseYield(recipe.recipeYield) ?? null,
         prepMinutes: parseIsoDuration(recipe.prepTime) ?? null,
         cookMinutes: parseIsoDuration(recipe.cookTime) ?? null,
-        ingredients: ingredients.map(decodeHtmlEntities),
-        steps: steps.map((s) => ({ ...s, text: decodeHtmlEntities(s.text) })),
+        ingredients,
+        steps,
       };
     } catch {
       /* continue */
@@ -256,7 +396,7 @@ function stepsFromProseHtml(blockHtml: string): RecipeStep[] {
 export function extractRecipeCard(html: string): Partial<ExtractedRecipe> | null {
   const ingredients = [
     ...html.matchAll(
-      /<(?:li|span|div)[^>]+(?:itemprop=["']recipeIngredient["']|jetpack-recipe-ingredient|p-ingredient)[^>]*>([\s\S]*?)<\/(?:li|span|div)>/gi,
+      /<(?:li|span|div)[^>]+(?:itemprop\s*=\s*(?:["']recipeIngredient["']|recipeIngredient(?=[\s>]))|jetpack-recipe-ingredient|p-ingredient)[^>]*>([\s\S]*?)<\/(?:li|span|div)>/gi,
     ),
   ]
     .map((m) => stripTags(m[1]))
@@ -273,21 +413,25 @@ export function extractRecipeCard(html: string): Partial<ExtractedRecipe> | null
 
   const titleMatch =
     html.match(/<(?:h1|h2|h3)[^>]+(?:jetpack-recipe-title|p-name)[^>]*>([\s\S]*?)<\/(?:h1|h2|h3)>/i) ||
-    html.match(/<[^>]+itemprop=["']name["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+    html.match(/<[^>]+itemprop\s*=\s*(?:["']name["']|name(?=[\s>]))[^>]*>([\s\S]*?)<\/[^>]+>/i);
 
   return {
     confidence: ingredients.length && steps.length ? "FULL" : "PARTIAL",
-    title: titleMatch ? stripTags(titleMatch[1]) : undefined,
+    title: titleMatch ? stripTags(titleMatch[1]) || undefined : undefined,
     ingredients,
     steps,
   };
 }
 
 export function extractMicrodata(html: string): Partial<ExtractedRecipe> | null {
-  const ingredients = [...html.matchAll(/<[^>]+itemprop=["']recipeIngredient["'][^>]*>([\s\S]*?)<\/[^>]+>/gi)]
+  const ingredients = [
+    ...html.matchAll(/<[^>]+itemprop\s*=\s*(?:["']recipeIngredient["']|recipeIngredient(?=[\s>]))[^>]*>([\s\S]*?)<\/[^>]+>/gi),
+  ]
     .map((m) => stripTags(m[1]))
     .filter(Boolean);
-  let steps = [...html.matchAll(/<[^>]+itemprop=["']recipeInstructions["'][^>]*>([\s\S]*?)<\/[^>]+>/gi)]
+  let steps = [
+    ...html.matchAll(/<[^>]+itemprop\s*=\s*(?:["']recipeInstructions["']|recipeInstructions(?=[\s>]))[^>]*>([\s\S]*?)<\/[^>]+>/gi),
+  ]
     .map((m) => {
       const text = stripTags(m[1]);
       return { text, minutes: parseStepMinutes(text) };
@@ -304,13 +448,13 @@ export function extractMicrodata(html: string): Partial<ExtractedRecipe> | null 
 
   if (!ingredients.length && !steps.length) return null;
 
-  const titleMatch = html.match(/<[^>]+itemprop=["']name["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
-  const descMatch = html.match(/<[^>]+itemprop=["']description["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+  const titleMatch = html.match(/<[^>]+itemprop\s*=\s*(?:["']name["']|name(?=[\s>]))[^>]*>([\s\S]*?)<\/[^>]+>/i);
+  const descMatch = html.match(/<[^>]+itemprop\s*=\s*(?:["']description["']|description(?=[\s>]))[^>]*>([\s\S]*?)<\/[^>]+>/i);
 
   return {
     confidence: ingredients.length && steps.length ? "FULL" : "PARTIAL",
-    title: titleMatch ? stripTags(titleMatch[1]) : undefined,
-    description: descMatch ? stripTags(descMatch[1]) : undefined,
+    title: titleMatch ? stripTags(titleMatch[1]) || undefined : undefined,
+    description: descMatch ? stripTags(descMatch[1]) || undefined : undefined,
     ingredients,
     steps,
   };
@@ -331,10 +475,23 @@ export function heuristicExtract(html: string): Partial<ExtractedRecipe> {
 }
 
 function meta(html: string, prop: string): string | undefined {
-  const og = html.match(new RegExp(`<meta[^>]+property=["']${prop}["'][^>]+content=(["'])(.*?)\\1`, "is"));
-  if (og) return og[2];
-  const name = html.match(new RegExp(`<meta[^>]+name=["']${prop}["'][^>]+content=(["'])(.*?)\\1`, "is"));
-  return name?.[2];
+  const escaped = prop.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patterns = [
+    new RegExp(
+      `<meta\\b[^>]*\\b(?:property|name)\\s*=\\s*(?:["']${escaped}["']|${escaped}(?=[\\s>]))[^>]*\\bcontent\\s*=\\s*(?:(["'])([\\s\\S]*?)\\1|([^\\s>]+))`,
+      "i",
+    ),
+    new RegExp(
+      `<meta\\b[^>]*\\bcontent\\s*=\\s*(?:(["'])([\\s\\S]*?)\\1|([^\\s>]+))[^>]*\\b(?:property|name)\\s*=\\s*(?:["']${escaped}["']|${escaped}(?=[\\s>]))`,
+      "i",
+    ),
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    const val = m?.[2] ?? m?.[3];
+    if (val) return val;
+  }
+  return undefined;
 }
 
 function bestPartial(
