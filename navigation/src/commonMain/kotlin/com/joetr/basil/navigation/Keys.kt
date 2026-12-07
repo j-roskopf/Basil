@@ -33,6 +33,9 @@ public data object AuthKey
 @Serializable
 public data object AccountKey
 
+@Serializable
+public data object ShoppingListKey
+
 public sealed class TopLevelDestination {
     public data object Recipes : TopLevelDestination()
     public data object Import : TopLevelDestination()

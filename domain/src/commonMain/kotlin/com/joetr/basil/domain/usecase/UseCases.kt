@@ -5,6 +5,7 @@ import com.joetr.basil.domain.model.ExtractedRecipe
 import com.joetr.basil.domain.model.Recipe
 import com.joetr.basil.domain.model.RecipeQuery
 import com.joetr.basil.domain.model.SessionState
+import com.joetr.basil.domain.model.ShoppingListState
 import com.joetr.basil.domain.model.SyncState
 import com.joetr.basil.domain.model.ThemeMode
 import com.joetr.basil.domain.parser.MelaRecipeParser
@@ -13,6 +14,7 @@ import com.joetr.basil.domain.repository.ImportRepository
 import com.joetr.basil.domain.repository.RecipeRepository
 import com.joetr.basil.domain.repository.SessionRepository
 import com.joetr.basil.domain.repository.SharedRecipeRepository
+import com.joetr.basil.domain.repository.ShoppingListRepository
 import com.joetr.basil.domain.repository.SyncRepository
 import com.joetr.basil.domain.repository.UserSettingsRepository
 import com.joetr.basil.platform.currentTimeMillis
@@ -336,4 +338,10 @@ public class SignOutUseCase(
     private val sessionRepository: SessionRepository,
 ) {
     public suspend operator fun invoke() = sessionRepository.signOut()
+}
+
+public class ObserveShoppingListUseCase(
+    private val shoppingListRepository: ShoppingListRepository,
+) {
+    public operator fun invoke(): Flow<ShoppingListState> = shoppingListRepository.observeShoppingList()
 }

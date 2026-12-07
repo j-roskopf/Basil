@@ -7,6 +7,7 @@ import com.joetr.basil.data.recipe.DefaultUserSettingsRepository
 import com.joetr.basil.data.recipe.DefaultImportRepository
 import com.joetr.basil.data.recipe.DefaultRecipeRepository
 import com.joetr.basil.data.recipe.DefaultSharedRecipeRepository
+import com.joetr.basil.data.recipe.DefaultShoppingListRepository
 import com.joetr.basil.data.recipe.DefaultSyncRepository
 import com.joetr.basil.data.recipe.sync.ImageUploadWorker
 import com.joetr.basil.data.recipe.sync.RecipeSyncService
@@ -41,6 +42,7 @@ import com.joetr.basil.feature.import.ImportViewModel
 import com.joetr.basil.feature.recipes.RecipeDetailViewModel
 import com.joetr.basil.feature.recipes.RecipesViewModel
 import com.joetr.basil.feature.recipes.SharedRecipeViewModel
+import com.joetr.basil.feature.recipes.ShoppingViewModel
 import com.joetr.basil.feature.scan.ScanViewModel
 import com.joetr.basil.feature.settings.SettingsViewModel
 import com.joetr.basil.network.BasilFirebase
@@ -84,6 +86,7 @@ public class AppGraph(
     public val imageRepositoryPublic: DefaultImageRepository get() = imageRepository
     private val imageUploadWorker = ImageUploadWorker(imageRepository, syncService, scope)
     private val userSettingsRepository = DefaultUserSettingsRepository(dataLayer.database, scope)
+    private val shoppingListRepository = DefaultShoppingListRepository(dataLayer.database, scope)
     public val updates = createAppUpdateService(scope, httpClient)
 
     private val startupJob = scope.launch {
@@ -110,6 +113,7 @@ public class AppGraph(
     }
 
     public val recipesViewModel: RecipesViewModel = RecipesViewModel(ObserveRecipesUseCase(recipeRepository))
+    public val shoppingViewModel: ShoppingViewModel = ShoppingViewModel(shoppingListRepository)
     public val recipeDetailViewModel: RecipeDetailViewModel = RecipeDetailViewModel(
         observeRecipe = ObserveRecipeUseCase(recipeRepository),
         deleteRecipe = DeleteRecipeUseCase(recipeRepository),
