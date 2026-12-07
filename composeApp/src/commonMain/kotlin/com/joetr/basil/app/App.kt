@@ -34,6 +34,7 @@ import com.joetr.basil.feature.import.ImportScreen
 import com.joetr.basil.feature.recipes.RecipeDetailScreen
 import com.joetr.basil.feature.recipes.RecipesTabContent
 import com.joetr.basil.feature.recipes.SharedRecipeScreen
+import com.joetr.basil.feature.recipes.ShoppingListScreen
 import com.joetr.basil.feature.settings.AccountScreen
 import com.joetr.basil.feature.settings.AppUpdateInstallDialog
 import com.joetr.basil.feature.scan.ScanScreen
@@ -45,6 +46,7 @@ import com.joetr.basil.navigation.EditorKey
 import com.joetr.basil.navigation.ImportKey
 import com.joetr.basil.navigation.RecipeDetailKey
 import com.joetr.basil.navigation.SharedRecipeKey
+import com.joetr.basil.navigation.ShoppingListKey
 import com.joetr.basil.navigation.ScanKey
 import com.joetr.basil.navigation.RecipesKey
 import com.joetr.basil.domain.model.SessionState
@@ -141,7 +143,7 @@ public fun App(graph: AppGraph, initialWebPath: String? = null) {
             val widthDp = maxWidth.value.toInt()
             val currentKey = backStack.lastOrNull()
             val canNavigateBack = when (currentKey) {
-                is RecipeDetailKey, is ScanKey, is CookKey, is AuthKey, is EditorKey -> true
+                is RecipeDetailKey, is ScanKey, is CookKey, is AuthKey, is EditorKey, is ShoppingListKey -> true
                 is SharedRecipeKey -> true
                 else -> widthDp >= 960 && selectedRecipeId != null
             }
@@ -151,14 +153,37 @@ public fun App(graph: AppGraph, initialWebPath: String? = null) {
                 isBackEnabled = canNavigateBack,
                 onBackCompleted = {
                     when (currentKey) {
-                        is RecipeDetailKey, is ScanKey, is CookKey, is AuthKey, is EditorKey, is SharedRecipeKey -> {
-                            backStack.removeLast()
+                        is RecipeDetailKey, is ScanKey, is CookKey, is AuthKey, is EditorKey, is SharedRecipeKey, is ShoppingListKey -> {
+                            if (backStack.size > 1) {
+                                backStack.removeLast()
+                            } else {
+                                backStack.clear()
+                                backStack += RecipesKey
+                            }
                         }
                         else -> selectedRecipeId = null
                     }
                 },
             )
             when (currentKey) {
+                is ShoppingListKey -> ShoppingListScreen(
+                    viewModel = graph.shoppingViewModel,
+                    onBack = {
+                        if (backStack.size > 1) {
+                            backStack.removeLast()
+                        } else {
+                            backStack.clear()
+                            backStack += RecipesKey
+                        }
+                    },
+                    onPickRecipes = {
+                        graph.shoppingViewModel.setShoppingMode(true)
+                        topLevel = TopLevelDestination.Recipes
+                        selectedRecipeId = null
+                        backStack.clear()
+                        backStack += RecipesKey
+                    },
+                )
                 is SharedRecipeKey -> SharedRecipeScreen(
                     viewModel = graph.sharedRecipeViewModel,
                     token = currentKey.token,
@@ -220,6 +245,8 @@ public fun App(graph: AppGraph, initialWebPath: String? = null) {
                                             onEdit = { id -> backStack += EditorKey(recipeId = id) },
                                             onCook = { id -> backStack += CookKey(recipeId = id) },
                                             onDeleted = { backStack.removeLast() },
+                                            shoppingViewModel = graph.shoppingViewModel,
+                                            onOpenShoppingList = { backStack += ShoppingListKey },
                                         )
                                         RecipeShellState.Scaffold -> AdaptiveScaffold(
                                             widthDp = widthDp,
@@ -253,6 +280,8 @@ public fun App(graph: AppGraph, initialWebPath: String? = null) {
                                                         onEdit = { recipeId -> backStack += EditorKey(recipeId = recipeId) },
                                                         onCook = { recipeId -> backStack += CookKey(recipeId = recipeId) },
                                                         onDeleted = { selectedRecipeId = null },
+                                                        shoppingViewModel = graph.shoppingViewModel,
+                                                        onOpenShoppingList = { backStack += ShoppingListKey },
                                                     )
                                                 }
                                                 TopLevelDestination.Import -> ImportScreen(

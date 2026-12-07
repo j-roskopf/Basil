@@ -8,6 +8,7 @@ public fun parseWebRoute(path: String): Any? {
         "share" -> segments.getOrNull(1)?.let { SharedRecipeKey(it) }
         "import" -> ImportKey
         "account" -> AccountKey
+        "shopping" -> ShoppingListKey
         else -> null
     }
 }

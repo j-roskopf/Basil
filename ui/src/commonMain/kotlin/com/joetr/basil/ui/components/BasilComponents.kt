@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,6 +54,7 @@ import com.joetr.basil.platform.imageUrlForDisplay
 import com.joetr.basil.platform.openUrl
 import com.joetr.basil.platform.targetSearchUrl
 import com.joetr.basil.domain.model.SyncStatus
+import com.joetr.basil.domain.recipe.IngredientQueryParser
 import basil.ui.generated.resources.BasilAssetIcon
 import basil.ui.generated.resources.BasilAssetIcons
 import com.joetr.basil.ui.icons.BasilIcon
@@ -341,7 +343,7 @@ public fun CircleIconButton(
     val background = if (onImage) {
         Color.Black.copy(alpha = 0.42f)
     } else {
-        BasilColors.SurfaceRaised.copy(alpha = 0.82f)
+        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.82f)
     }
     val resolvedTint = tint ?: if (onImage) Color.White else MaterialTheme.colorScheme.onSurface
     Box(
@@ -676,6 +678,7 @@ public fun ScreenTitleRow(
     modifier: Modifier = Modifier,
     onMore: (() -> Unit)? = null,
     onAdd: (() -> Unit)? = null,
+    trailingActions: (@Composable RowScope.() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -688,11 +691,15 @@ public fun ScreenTitleRow(
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.weight(1f),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(BasilSpacing.sm)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(BasilSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            trailingActions?.invoke(this)
             if (onAdd != null) {
                 Box(
                     modifier = Modifier
-            .size(30.dp)
+                        .size(30.dp)
                         .clickable(onClick = onAdd),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -702,7 +709,7 @@ public fun ScreenTitleRow(
             if (onMore != null) {
                 Box(
                     modifier = Modifier
-                    .size(30.dp)
+                        .size(30.dp)
                         .clickable(onClick = onMore),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -713,47 +720,12 @@ public fun ScreenTitleRow(
     }
 }
 
-internal fun splitIngredient(raw: String): Pair<String?, String> {
-    val match = Regex(
-        pattern = """^(\d+(?:[./]\d+)?(?:\s*[-–]\s*\d+(?:[./]\d+)?)?\s*(?:g|kg|ml|l|oz|lb|tsp|tbsp|cups?|cans?|cloves?|pcs?|tbsp\.?|tsp\.?)?)\s+(.+)$""",
-        option = RegexOption.IGNORE_CASE,
-    ).find(raw.trim())
-    return if (match != null) {
-        match.groupValues[1] to match.groupValues[2]
-    } else {
-        null to raw
-    }
-}
-
-private val leadingQuantityRegex = Regex(
-    pattern = """^(?:\d+(?:[./]\d+)?(?:\s*[-–]\s*\d+(?:[./]\d+)?)?|[¼½¾⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+)\s*""",
-)
-
-private val leadingUnitRegex = Regex(
-    pattern = """^(?:pounds?|lbs?|ounces?|oz\.?|grams?|kilograms?|kgs?|milliliters?|liters?|mls?|""" +
-        """teaspoons?|tablespoons?|tsps?|tbsps?|tbs\.?|cups?|cans?|cloves?|pieces?|pcs?|""" +
-        """pinches?|dashes?|packages?|pkgs?|sticks?|bunches?|slices?|heads?|""" +
-        """quarts?|qts?|pints?|pts?|gallons?|gals?|fluid\s+ounces?|fl\.?\s*oz\.?|""" +
-        """kg|ml|tsp|tbsp|g|l)\.?\s+""",
-    option = RegexOption.IGNORE_CASE,
-)
+internal fun splitIngredient(raw: String): Pair<String?, String> =
+    IngredientQueryParser.splitIngredient(raw)
 
 /** Ingredient name suitable for grocery search (drops quantities, units, and prep notes). */
-internal fun ingredientSearchQuery(raw: String, rest: String = splitIngredient(raw).second): String {
-    var query = rest.ifBlank { raw }.trim()
-    query = query.replace(Regex("""\([^)]*\)"""), " ")
-    query = query.substringBefore(',').trim()
-    // Keep stripping leading amounts/units so poorly split lines like "4" + "pounds butter"
-    // (or "pounds butter" alone) don't search with sizing words.
-    var previous: String
-    do {
-        previous = query
-        query = leadingQuantityRegex.replace(query, "").trim()
-        query = leadingUnitRegex.replace(query, "").trim()
-    } while (query != previous)
-    query = query.replace(Regex("""\s+"""), " ").trim()
-    return query.ifBlank { raw.trim() }
-}
+internal fun ingredientSearchQuery(raw: String, rest: String = splitIngredient(raw).second): String =
+    IngredientQueryParser.searchQuery(raw, rest)
 
 public fun hostFromUrl(url: String?): String? {
     if (url.isNullOrBlank()) return null

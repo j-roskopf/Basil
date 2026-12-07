@@ -1,11 +1,14 @@
 package com.joetr.basil.domain.repository
 
 import com.joetr.basil.domain.model.ExtractedRecipe
+import com.joetr.basil.domain.model.GroceryStore
 import com.joetr.basil.domain.model.Recipe
 import com.joetr.basil.domain.model.RecipeQuery
 import com.joetr.basil.domain.model.SessionState
 import com.joetr.basil.domain.model.SharedRecipe
 import com.joetr.basil.domain.model.SharedRecipeLink
+import com.joetr.basil.domain.model.ShoppingItem
+import com.joetr.basil.domain.model.ShoppingListState
 import com.joetr.basil.domain.model.SyncState
 import com.joetr.basil.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -75,4 +78,30 @@ public interface UserSettingsRepository {
     public suspend fun setThemeMode(mode: ThemeMode)
     public fun observeShowStoreSearchLinks(): Flow<Boolean>
     public suspend fun setShowStoreSearchLinks(enabled: Boolean)
+}
+
+public interface ShoppingListRepository {
+    public fun observeShoppingList(): Flow<ShoppingListState>
+    public suspend fun toggleRecipe(
+        recipe: Recipe,
+        ingredientsOverride: List<String>? = null,
+        servingsOverride: Int? = null,
+    ): Boolean
+    public suspend fun addRecipe(
+        recipe: Recipe,
+        ingredientsOverride: List<String>? = null,
+        servingsOverride: Int? = null,
+    )
+    public suspend fun removeRecipe(recipeId: String)
+    public suspend fun addCustomItem(
+        text: String,
+        store: GroceryStore = GroceryStore.TARGET,
+    )
+    public suspend fun removeItem(itemId: String)
+    public suspend fun restoreItem(item: ShoppingItem, index: Int? = null)
+    public suspend fun setItemStore(itemId: String, store: GroceryStore)
+    public suspend fun setItemChecked(itemId: String, checked: Boolean)
+    public suspend fun toggleItemChecked(itemId: String)
+    public suspend fun clearChecked()
+    public suspend fun clearAll()
 }

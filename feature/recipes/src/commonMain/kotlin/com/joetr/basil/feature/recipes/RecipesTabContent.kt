@@ -44,6 +44,8 @@ public fun RecipesTabContent(
     onEdit: (String) -> Unit,
     onCook: (String) -> Unit,
     onDeleted: () -> Unit,
+    shoppingViewModel: ShoppingViewModel? = null,
+    onOpenShoppingList: (() -> Unit)? = null,
 ) {
     if (widthDp >= 960) {
         val detailOpen = selectedRecipeId != null
@@ -87,6 +89,8 @@ public fun RecipesTabContent(
                                 onRecipeClick = onRecipeClick,
                                 onAddRecipe = onAddRecipe,
                                 detailOpenRecipeId = detailId,
+                                shoppingViewModel = shoppingViewModel,
+                                onOpenShoppingList = onOpenShoppingList,
                             )
                         }
                         if (detailId != null) {
@@ -106,6 +110,8 @@ public fun RecipesTabContent(
                                     onEdit = onEdit,
                                     onCook = onCook,
                                     onDeleted = onDeleted,
+                                    shoppingViewModel = shoppingViewModel,
+                                    onOpenShoppingList = onOpenShoppingList,
                                 )
                             }
                         }
@@ -118,6 +124,8 @@ public fun RecipesTabContent(
             viewModel = recipesViewModel,
             onRecipeClick = onRecipeClick,
             onAddRecipe = onAddRecipe,
+            shoppingViewModel = shoppingViewModel,
+            onOpenShoppingList = onOpenShoppingList,
         )
     }
 }

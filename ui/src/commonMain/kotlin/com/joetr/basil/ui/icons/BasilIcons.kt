@@ -542,4 +542,30 @@ public object BasilIcons {
             drawPath(path, tint, style = stroke)
         }
     }
+
+    public val ExternalLink: BasilIconPainter = BasilIconPainter { scope, tint, stroke ->
+        with(scope) {
+            val box = Path().apply {
+                moveTo(size.width * 0.46f, size.height * 0.24f)
+                lineTo(size.width * 0.24f, size.height * 0.24f)
+                lineTo(size.width * 0.24f, size.height * 0.76f)
+                lineTo(size.width * 0.76f, size.height * 0.76f)
+                lineTo(size.width * 0.76f, size.height * 0.54f)
+            }
+            drawPath(box, tint, style = stroke)
+            drawLine(
+                tint,
+                Offset(size.width * 0.48f, size.height * 0.52f),
+                Offset(size.width * 0.78f, size.height * 0.22f),
+                stroke.width,
+                StrokeCap.Round,
+            )
+            val head = Path().apply {
+                moveTo(size.width * 0.56f, size.height * 0.22f)
+                lineTo(size.width * 0.78f, size.height * 0.22f)
+                lineTo(size.width * 0.78f, size.height * 0.44f)
+            }
+            drawPath(head, tint, style = stroke)
+        }
+    }
 }

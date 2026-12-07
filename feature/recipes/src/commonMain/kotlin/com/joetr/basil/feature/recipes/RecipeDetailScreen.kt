@@ -2,6 +2,7 @@ package com.joetr.basil.feature.recipes
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.unit.dp
 import com.joetr.basil.domain.model.Recipe
 import com.joetr.basil.domain.model.SharedRecipeLink
+import com.joetr.basil.domain.model.ShoppingListState
 import com.joetr.basil.domain.recipe.IngredientScaler
 import com.joetr.basil.domain.model.RecipeStep
 import com.joetr.basil.domain.usecase.DeleteRecipeUseCase
@@ -48,6 +50,7 @@ import com.joetr.basil.domain.usecase.RevokeSharedRecipeUseCase
 import com.joetr.basil.domain.usecase.ToggleFavouriteUseCase
 import com.joetr.basil.domain.share.RecipeShareTextFormatter
 import com.joetr.basil.ui.components.CircleIconButton
+import com.joetr.basil.ui.components.CircularCheck
 import com.joetr.basil.ui.components.DetailAction
 import com.joetr.basil.ui.components.DetailStat
 import com.joetr.basil.ui.components.HairlineDivider
@@ -64,6 +67,7 @@ import com.joetr.basil.ui.motion.sharedRecipeTitle
 import com.joetr.basil.ui.theme.BasilRadii
 import com.joetr.basil.ui.theme.BasilSpacing
 import com.joetr.basil.platform.copyText
+import com.joetr.basil.platform.hapticSuccess
 import com.joetr.basil.platform.shareText
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
@@ -99,8 +103,14 @@ public fun RecipeDetailScreen(
     onCook: (String) -> Unit,
     onDeleted: () -> Unit = onBack,
     modifier: Modifier = Modifier,
+    shoppingViewModel: ShoppingViewModel? = null,
+    onOpenShoppingList: (() -> Unit)? = null,
 ) {
     val recipe by viewModel.recipe(recipeId).collectAsState(initial = null)
+    val shoppingState = shoppingViewModel
+        ?.shoppingList
+        ?.collectAsState(initial = ShoppingListState())
+        ?.value ?: ShoppingListState()
     val scope = rememberCoroutineScope()
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -162,7 +172,21 @@ public fun RecipeDetailScreen(
                             item = item,
                             totalMinutes = totalMinutes,
                             adjustedServings = adjustedServings,
+                            inShoppingList = shoppingState.containsRecipe(item.id),
                             onCook = { onCook(item.id) },
+                            onToggleShopping = shoppingViewModel?.let { svm ->
+                                { ingredients, servings ->
+                                    scope.launch {
+                                        val added = svm.toggleRecipe(
+                                            recipe = item,
+                                            ingredientsOverride = ingredients,
+                                            servingsOverride = servings,
+                                        )
+                                        if (added) hapticSuccess()
+                                    }
+                                }
+                            },
+                            onOpenShoppingList = onOpenShoppingList,
                             onEdit = { onEdit(item.id) },
                             onShare = { showShareDialog = true },
                             onAdjustServings = { showAdjustServings = true },
@@ -199,7 +223,21 @@ public fun RecipeDetailScreen(
                                 item = item,
                                 totalMinutes = totalMinutes,
                                 adjustedServings = adjustedServings,
+                                inShoppingList = shoppingState.containsRecipe(item.id),
                                 onCook = { onCook(item.id) },
+                                onToggleShopping = shoppingViewModel?.let { svm ->
+                                    { ingredients, servings ->
+                                        scope.launch {
+                                            val added = svm.toggleRecipe(
+                                                recipe = item,
+                                                ingredientsOverride = ingredients,
+                                                servingsOverride = servings,
+                                            )
+                                            if (added) hapticSuccess()
+                                        }
+                                    }
+                                },
+                                onOpenShoppingList = onOpenShoppingList,
                                 onEdit = { onEdit(item.id) },
                                 onShare = { showShareDialog = true },
                                 onAdjustServings = { showAdjustServings = true },
@@ -338,7 +376,10 @@ private fun RecipeDetailContent(
     item: Recipe,
     totalMinutes: Int?,
     adjustedServings: Int?,
+    inShoppingList: Boolean,
     onCook: () -> Unit,
+    onToggleShopping: ((List<String>, Int?) -> Unit)?,
+    onOpenShoppingList: (() -> Unit)?,
     onEdit: () -> Unit,
     onShare: () -> Unit,
     onAdjustServings: () -> Unit,
@@ -404,14 +445,25 @@ private fun RecipeDetailContent(
 
         Spacer(Modifier.height(BasilSpacing.lg))
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(BasilSpacing.xl),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(
+                if (onToggleShopping != null) BasilSpacing.md else BasilSpacing.xl,
+            ),
         ) {
             DetailAction(
                 icon = BasilIcons.Play,
                 label = "Cook",
                 onClick = onCook,
             )
+            if (onToggleShopping != null) {
+                DetailAction(
+                    icon = BasilIcons.Bag,
+                    label = if (inShoppingList) "In list" else "Shop",
+                    onClick = { onToggleShopping(displayIngredients, displayServings) },
+                )
+            }
             if (item.ingredients.isNotEmpty()) {
                 DetailAction(
                     assetIcon = BasilAssetIcons.Adjust,
@@ -431,6 +483,33 @@ private fun RecipeDetailContent(
                 label = "Share",
                 onClick = onShare,
             )
+        }
+
+        if (inShoppingList && onOpenShoppingList != null) {
+            Spacer(Modifier.height(BasilSpacing.md))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(BasilRadii.card))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .clickable(onClick = onOpenShoppingList)
+                    .padding(horizontal = BasilSpacing.md, vertical = BasilSpacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(BasilSpacing.sm),
+            ) {
+                CircularCheck(checked = true)
+                Text(
+                    "In this week's shopping list",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "View list",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
 
         Spacer(Modifier.height(BasilSpacing.lg))
