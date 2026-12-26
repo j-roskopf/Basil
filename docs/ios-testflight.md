@@ -70,6 +70,8 @@ If you prefer manual signing instead of Cloud Managed Signing, also add:
 | `IOS_CERTIFICATE_PASSWORD` | Password set when exporting the `.p12` |
 | `IOS_PROVISIONING_PROFILE_BASE64` | Base64 of an **App Store Connect** (Distribution) `.mobileprovision` for `com.joetr.basil` |
 
+Manual signing secrets take precedence over cloud signing when present. If you previously configured these secrets for development or Ad Hoc builds (an Apple Development certificate or a profile with `get-task-allow` / provisioned devices), remove them or replace them with the distribution values above. When the App Store Connect API key is also configured, the release workflow will warn and fall back to Cloud Managed Signing for TestFlight instead of failing; Cloud Managed Signing requires an Admin API key.
+
 #### Verify existing Firebase/Google iOS secrets
 
 Make sure these secrets are also set in GitHub Actions so login/sync work in TestFlight builds:

@@ -625,6 +625,38 @@ jobs:
             exit 1
           fi
 
+          configure_cloud_signing() {
+            local team_id="$1"
+            echo "Setting up App Store Connect cloud signing for Team ID ${team_id}..."
+
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0">' \
+              '<dict>' \
+              '  <key>destination</key>' \
+              '  <string>upload</string>' \
+              '  <key>manageAppVersionAndBuildNumber</key>' \
+              '  <false/>' \
+              '  <key>method</key>' \
+              '  <string>app-store-connect</string>' \
+              '  <key>signingStyle</key>' \
+              '  <string>automatic</string>' \
+              '  <key>stripSwiftSymbols</key>' \
+              '  <true/>' \
+              '  <key>teamID</key>' \
+              "  <string>${team_id}</string>" \
+              '  <key>uploadSymbols</key>' \
+              '  <true/>' \
+              '</dict>' \
+              '</plist>' > "${RUNNER_TEMP}/ExportOptionsUpload.plist"
+
+            {
+              echo "IOS_SIGNING_MODE=cloud"
+              echo "IOS_TEAM_ID=${team_id}"
+            } >> "${GITHUB_ENV}"
+          }
+
           if [[ -n "${IOS_PROVISIONING_PROFILE_BASE64}" && -n "${IOS_CERTIFICATE_BASE64}" ]]; then
             echo "Setting up manual iOS distribution signing..."
 
@@ -682,112 +714,91 @@ jobs:
               is_app_store_profile="true"
             fi
 
-            if [[ "${upload_testflight}" == "true" ]]; then
-              if [[ -z "${dist_identity}" ]]; then
-                echo "::error::TestFlight upload requires an Apple Distribution certificate in IOS_CERTIFICATE_BASE64."
-                exit 1
-              fi
-              if [[ "${is_app_store_profile}" != "true" ]]; then
-                echo "::error::TestFlight upload requires an App Store Connect distribution provisioning profile in IOS_PROVISIONING_PROFILE_BASE64 (not a Development or Ad Hoc profile)."
-                exit 1
-              fi
+            missing_testflight_signing=()
+            if [[ -z "${dist_identity}" ]]; then
+              missing_testflight_signing+=("Apple Distribution certificate in IOS_CERTIFICATE_BASE64")
+            fi
+            if [[ "${is_app_store_profile}" != "true" ]]; then
+              missing_testflight_signing+=("App Store Connect distribution provisioning profile in IOS_PROVISIONING_PROFILE_BASE64 (not a Development or Ad Hoc profile)")
             fi
 
-            if [[ "${is_app_store_profile}" == "true" ]]; then
-              export_method="app-store-connect"
-              signing_identity="${dist_identity:-Apple Distribution}"
-              signing_cert_selector="Apple Distribution"
-              if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
-                signing_cert_selector="iPhone Distribution"
+            if [[ "${upload_testflight}" == "true" && ${#missing_testflight_signing[@]} -gt 0 ]]; then
+              echo "::warning::Manual iOS signing secrets are not valid for TestFlight: missing ${missing_testflight_signing[*]}. Falling back to App Store Connect cloud signing. Remove IOS_CERTIFICATE_BASE64, IOS_CERTIFICATE_PASSWORD, and IOS_PROVISIONING_PROFILE_BASE64, or replace them with an Apple Distribution certificate and App Store Connect distribution provisioning profile."
+              if [[ -f "${keychain_path}" ]]; then
+                security delete-keychain "${keychain_path}" || true
               fi
-            elif [[ "${GET_TASK_ALLOW}" == "true" ]]; then
-              export_method="debugging"
-              signing_identity="${dev_identity:-Apple Development}"
-              signing_cert_selector="Apple Development"
+              security list-keychains -d user -s login.keychain
+              rm -f "${HOME}/Library/MobileDevice/Provisioning Profiles/${UUID}.mobileprovision"
+              configure_cloud_signing "${APPLE_TEAM_ID:-LVCF4PVSY3}"
             else
-              export_method="release-testing"
-              signing_identity="${dist_identity:-Apple Distribution}"
-              signing_cert_selector="Apple Distribution"
-              if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
-                signing_cert_selector="iPhone Distribution"
+              if [[ "${is_app_store_profile}" == "true" ]]; then
+                export_method="app-store-connect"
+                signing_identity="${dist_identity:-Apple Distribution}"
+                signing_cert_selector="Apple Distribution"
+                if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
+                  signing_cert_selector="iPhone Distribution"
+                fi
+              elif [[ "${GET_TASK_ALLOW}" == "true" ]]; then
+                export_method="debugging"
+                signing_identity="${dev_identity:-Apple Development}"
+                signing_cert_selector="Apple Development"
+              else
+                export_method="release-testing"
+                signing_identity="${dist_identity:-Apple Distribution}"
+                signing_cert_selector="Apple Distribution"
+                if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
+                  signing_cert_selector="iPhone Distribution"
+                fi
               fi
+
+              write_manual_export_options() {
+                local dest="$1"
+                local out_file="$2"
+                printf '%s\n' \
+                  '<?xml version="1.0" encoding="UTF-8"?>' \
+                  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                  '<plist version="1.0">' \
+                  '<dict>' \
+                  '  <key>destination</key>' \
+                  "  <string>${dest}</string>" \
+                  '  <key>manageAppVersionAndBuildNumber</key>' \
+                  '  <false/>' \
+                  '  <key>method</key>' \
+                  "  <string>${export_method}</string>" \
+                  '  <key>signingCertificate</key>' \
+                  "  <string>${signing_cert_selector}</string>" \
+                  '  <key>signingStyle</key>' \
+                  '  <string>manual</string>' \
+                  '  <key>stripSwiftSymbols</key>' \
+                  '  <true/>' \
+                  '  <key>teamID</key>' \
+                  "  <string>${TEAM_ID}</string>" \
+                  '  <key>uploadSymbols</key>' \
+                  '  <true/>' \
+                  '  <key>provisioningProfiles</key>' \
+                  '  <dict>' \
+                  "    <key>${BUNDLE_ID}</key>" \
+                  "    <string>${UUID}</string>" \
+                  '  </dict>' \
+                  '</dict>' \
+                  '</plist>' > "${out_file}"
+              }
+
+              write_manual_export_options "export" "${RUNNER_TEMP}/ExportOptions.plist"
+              if [[ "${upload_testflight}" == "true" ]]; then
+                write_manual_export_options "upload" "${RUNNER_TEMP}/ExportOptionsUpload.plist"
+              fi
+
+              {
+                echo "IOS_SIGNING_MODE=manual"
+                echo "IOS_TEAM_ID=${TEAM_ID}"
+                echo "IOS_SIGNING_IDENTITY=${signing_identity}"
+                echo "IOS_PROVISIONING_PROFILE_UUID=${UUID}"
+                echo "IOS_KEYCHAIN_PATH=${keychain_path}"
+              } >> "${GITHUB_ENV}"
             fi
-
-            write_manual_export_options() {
-              local dest="$1"
-              local out_file="$2"
-              printf '%s\n' \
-                '<?xml version="1.0" encoding="UTF-8"?>' \
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                '<plist version="1.0">' \
-                '<dict>' \
-                '  <key>destination</key>' \
-                "  <string>${dest}</string>" \
-                '  <key>manageAppVersionAndBuildNumber</key>' \
-                '  <false/>' \
-                '  <key>method</key>' \
-                "  <string>${export_method}</string>" \
-                '  <key>signingCertificate</key>' \
-                "  <string>${signing_cert_selector}</string>" \
-                '  <key>signingStyle</key>' \
-                '  <string>manual</string>' \
-                '  <key>stripSwiftSymbols</key>' \
-                '  <true/>' \
-                '  <key>teamID</key>' \
-                "  <string>${TEAM_ID}</string>" \
-                '  <key>uploadSymbols</key>' \
-                '  <true/>' \
-                '  <key>provisioningProfiles</key>' \
-                '  <dict>' \
-                "    <key>${BUNDLE_ID}</key>" \
-                "    <string>${UUID}</string>" \
-                '  </dict>' \
-                '</dict>' \
-                '</plist>' > "${out_file}"
-            }
-
-            write_manual_export_options "export" "${RUNNER_TEMP}/ExportOptions.plist"
-            if [[ "${upload_testflight}" == "true" ]]; then
-              write_manual_export_options "upload" "${RUNNER_TEMP}/ExportOptionsUpload.plist"
-            fi
-
-            {
-              echo "IOS_SIGNING_MODE=manual"
-              echo "IOS_TEAM_ID=${TEAM_ID}"
-              echo "IOS_SIGNING_IDENTITY=${signing_identity}"
-              echo "IOS_PROVISIONING_PROFILE_UUID=${UUID}"
-              echo "IOS_KEYCHAIN_PATH=${keychain_path}"
-            } >> "${GITHUB_ENV}"
           elif [[ "${upload_testflight}" == "true" ]]; then
-            team_id="${APPLE_TEAM_ID:-LVCF4PVSY3}"
-            echo "Setting up App Store Connect cloud signing for Team ID ${team_id}..."
-
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '  <key>destination</key>' \
-              '  <string>upload</string>' \
-              '  <key>manageAppVersionAndBuildNumber</key>' \
-              '  <false/>' \
-              '  <key>method</key>' \
-              '  <string>app-store-connect</string>' \
-              '  <key>signingStyle</key>' \
-              '  <string>automatic</string>' \
-              '  <key>stripSwiftSymbols</key>' \
-              '  <true/>' \
-              '  <key>teamID</key>' \
-              "  <string>${team_id}</string>" \
-              '  <key>uploadSymbols</key>' \
-              '  <true/>' \
-              '</dict>' \
-              '</plist>' > "${RUNNER_TEMP}/ExportOptionsUpload.plist"
-
-            {
-              echo "IOS_SIGNING_MODE=cloud"
-              echo "IOS_TEAM_ID=${team_id}"
-            } >> "${GITHUB_ENV}"
+            configure_cloud_signing "${APPLE_TEAM_ID:-LVCF4PVSY3}"
           else
             echo "iOS signing and App Store Connect secrets not provided. Building unsigned IPA."
             echo "IOS_SIGNING_MODE=unsigned" >> "${GITHUB_ENV}"
