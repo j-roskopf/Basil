@@ -561,41 +561,112 @@ jobs:
             '</dict>' \
             '</plist>' > "${plist_path}"
 
-      - name: Update iOS version info
+      - name: Compute iOS version info
         shell: bash
-        run: |
-          plutil -replace CFBundleShortVersionString -string "${VERSION}" iosApp/iosApp/Info.plist
-          plutil -replace CFBundleVersion -string "${VERSION_CODE}" iosApp/iosApp/Info.plist
         env:
           VERSION: ${{ needs.version.outputs.version }}
           VERSION_CODE: ${{ needs.version.outputs.version_code }}
-
-      - name: Set up iOS code signing and profiles
-        shell: bash
         run: |
-          if [[ -n "${IOS_PROVISIONING_PROFILE_BASE64}" && -n "${IOS_CERTIFICATE_BASE64}" ]]; then
-            echo "Setting up iOS code signing..."
+          set -euo pipefail
+          # Apple App Store Connect rejects leading zeros in CFBundleShortVersionString segments (e.g. 2026.0105.0042).
+          IFS='.' read -r v_major v_minor v_patch <<< "${VERSION}"
+          ios_marketing_version="$((10#${v_major})).$((10#${v_minor})).$((10#${v_patch}))"
+          echo "iOS Marketing Version: ${ios_marketing_version} (Build: ${VERSION_CODE})"
+          {
+            echo "IOS_MARKETING_VERSION=${ios_marketing_version}"
+            echo "IOS_BUILD_NUMBER=${VERSION_CODE}"
+          } >> "${GITHUB_ENV}"
 
-            ios_cert_path="${RUNNER_TEMP}/ios-developer.p12"
+      - name: Set up iOS code signing and App Store Connect credentials
+        shell: bash
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+
+          asc_missing=()
+          asc_present=0
+          if [[ -n "${APP_STORE_CONNECT_API_KEY_BASE64}" ]]; then asc_present=$((asc_present + 1)); else asc_missing+=("APP_STORE_CONNECT_API_KEY_BASE64"); fi
+          if [[ -n "${APP_STORE_CONNECT_API_KEY_ID}" ]]; then asc_present=$((asc_present + 1)); else asc_missing+=("APP_STORE_CONNECT_API_KEY_ID"); fi
+          if [[ -n "${APP_STORE_CONNECT_API_ISSUER_ID}" ]]; then asc_present=$((asc_present + 1)); else asc_missing+=("APP_STORE_CONNECT_API_ISSUER_ID"); fi
+
+          if (( asc_present > 0 && asc_present < 3 )); then
+            echo "::error::Incomplete App Store Connect API Key secrets. Missing: ${asc_missing[*]}"
+            exit 1
+          fi
+
+          upload_testflight="false"
+          asc_key_path=""
+          if (( asc_present == 3 )); then
+            upload_testflight="true"
+            asc_key_path="${RUNNER_TEMP}/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+            echo "${APP_STORE_CONNECT_API_KEY_BASE64}" | base64 --decode > "${asc_key_path}"
+            chmod 600 "${asc_key_path}"
+            echo "App Store Connect API key configured (Key ID: ${APP_STORE_CONNECT_API_KEY_ID})."
+          fi
+
+          {
+            echo "UPLOAD_TESTFLIGHT=${upload_testflight}"
+            echo "ASC_KEY_PATH=${asc_key_path}"
+          } >> "${GITHUB_ENV}"
+
+          if [[ -n "${IOS_CERTIFICATE_BASE64}" && -z "${IOS_PROVISIONING_PROFILE_BASE64}" ]]; then
+            echo "::error::IOS_CERTIFICATE_BASE64 is set without IOS_PROVISIONING_PROFILE_BASE64. Provide both for manual signing, or omit both to use App Store Connect cloud signing."
+            exit 1
+          fi
+          if [[ -z "${IOS_CERTIFICATE_BASE64}" && -n "${IOS_PROVISIONING_PROFILE_BASE64}" ]]; then
+            echo "::error::IOS_PROVISIONING_PROFILE_BASE64 is set without IOS_CERTIFICATE_BASE64. Provide both for manual signing, or omit both to use App Store Connect cloud signing."
+            exit 1
+          fi
+
+          if [[ -n "${IOS_PROVISIONING_PROFILE_BASE64}" && -n "${IOS_CERTIFICATE_BASE64}" ]]; then
+            echo "Setting up manual iOS distribution signing..."
+
+            if [[ -z "${IOS_CERTIFICATE_PASSWORD}" ]]; then
+              echo "::error::IOS_CERTIFICATE_PASSWORD is required when IOS_CERTIFICATE_BASE64 is set."
+              exit 1
+            fi
+
+            keychain_password="${MACOS_KEYCHAIN_PASSWORD:-$(openssl rand -hex 24)}"
+            ios_cert_path="${RUNNER_TEMP}/ios-distribution.p12"
             echo "${IOS_CERTIFICATE_BASE64}" | base64 --decode > "${ios_cert_path}"
 
             keychain_path="${RUNNER_TEMP}/ios-signing.keychain-db"
-            security create-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "${keychain_path}"
+            security create-keychain -p "${keychain_password}" "${keychain_path}"
             security set-keychain-settings -lut 21600 "${keychain_path}"
-            security unlock-keychain -p "${MACOS_KEYCHAIN_PASSWORD}" "${keychain_path}"
+            security unlock-keychain -p "${keychain_password}" "${keychain_path}"
             security import "${ios_cert_path}" -P "${IOS_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
             security list-keychains -d user -s "${keychain_path}" login.keychain
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${MACOS_KEYCHAIN_PASSWORD}" "${keychain_path}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain_path}"
+            rm -f "${ios_cert_path}"
 
-            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+            identities="$(security find-identity -v -p codesigning "${keychain_path}")"
+            echo "Imported signing identities:"
+            echo "${identities}"
+
+            dist_identity="$(echo "${identities}" | awk -F'"' '/Apple Distribution:|iPhone Distribution:/ {print $2; exit}')"
+            dev_identity="$(echo "${identities}" | awk -F'"' '/Apple Development:|iPhone Developer:/ {print $2; exit}')"
+
+            mkdir -p "${HOME}/Library/MobileDevice/Provisioning Profiles"
             profile_path="${HOME}/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
             echo "${IOS_PROVISIONING_PROFILE_BASE64}" | base64 --decode > "${profile_path}"
 
             security cms -D -i "${profile_path}" > "${RUNNER_TEMP}/profile.plist"
-            UUID=$(plutil -extract UUID raw "${RUNNER_TEMP}/profile.plist")
-            TEAM_ID=$(plutil -extract TeamIdentifier.0 raw "${RUNNER_TEMP}/profile.plist")
-            APPLICATION_ID=$(plutil -extract Entitlements.application-identifier raw "${RUNNER_TEMP}/profile.plist")
+            UUID="$(plutil -extract UUID raw "${RUNNER_TEMP}/profile.plist")"
+            TEAM_ID="$(plutil -extract TeamIdentifier.0 raw "${RUNNER_TEMP}/profile.plist")"
+            APPLICATION_ID="$(plutil -extract Entitlements.application-identifier raw "${RUNNER_TEMP}/profile.plist")"
             BUNDLE_ID="${APPLICATION_ID#*.}"
+            GET_TASK_ALLOW="$(plutil -extract Entitlements.get-task-allow raw "${RUNNER_TEMP}/profile.plist" 2>/dev/null || echo "false")"
+            HAS_DEVICES="false"
+            if plutil -extract ProvisionedDevices raw "${RUNNER_TEMP}/profile.plist" >/dev/null 2>&1; then
+              HAS_DEVICES="true"
+            fi
 
             mv "${profile_path}" "${HOME}/Library/MobileDevice/Provisioning Profiles/${UUID}.mobileprovision"
 
@@ -603,62 +674,144 @@ jobs:
             echo "  UUID: ${UUID}"
             echo "  Team ID: ${TEAM_ID}"
             echo "  Bundle ID: ${BUNDLE_ID}"
+            echo "  get-task-allow: ${GET_TASK_ALLOW}"
+            echo "  Has ProvisionedDevices: ${HAS_DEVICES}"
+
+            is_app_store_profile="false"
+            if [[ "${GET_TASK_ALLOW}" != "true" && "${HAS_DEVICES}" == "false" ]]; then
+              is_app_store_profile="true"
+            fi
+
+            if [[ "${upload_testflight}" == "true" ]]; then
+              if [[ -z "${dist_identity}" ]]; then
+                echo "::error::TestFlight upload requires an Apple Distribution certificate in IOS_CERTIFICATE_BASE64."
+                exit 1
+              fi
+              if [[ "${is_app_store_profile}" != "true" ]]; then
+                echo "::error::TestFlight upload requires an App Store Connect distribution provisioning profile in IOS_PROVISIONING_PROFILE_BASE64 (not a Development or Ad Hoc profile)."
+                exit 1
+              fi
+            fi
+
+            if [[ "${is_app_store_profile}" == "true" ]]; then
+              export_method="app-store-connect"
+              signing_identity="${dist_identity:-Apple Distribution}"
+              signing_cert_selector="Apple Distribution"
+              if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
+                signing_cert_selector="iPhone Distribution"
+              fi
+            elif [[ "${GET_TASK_ALLOW}" == "true" ]]; then
+              export_method="debugging"
+              signing_identity="${dev_identity:-Apple Development}"
+              signing_cert_selector="Apple Development"
+            else
+              export_method="release-testing"
+              signing_identity="${dist_identity:-Apple Distribution}"
+              signing_cert_selector="Apple Distribution"
+              if [[ "${signing_identity}" == iPhone\ Distribution:* ]]; then
+                signing_cert_selector="iPhone Distribution"
+              fi
+            fi
+
+            write_manual_export_options() {
+              local dest="$1"
+              local out_file="$2"
+              printf '%s\n' \
+                '<?xml version="1.0" encoding="UTF-8"?>' \
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                '<plist version="1.0">' \
+                '<dict>' \
+                '  <key>destination</key>' \
+                "  <string>${dest}</string>" \
+                '  <key>manageAppVersionAndBuildNumber</key>' \
+                '  <false/>' \
+                '  <key>method</key>' \
+                "  <string>${export_method}</string>" \
+                '  <key>signingCertificate</key>' \
+                "  <string>${signing_cert_selector}</string>" \
+                '  <key>signingStyle</key>' \
+                '  <string>manual</string>' \
+                '  <key>stripSwiftSymbols</key>' \
+                '  <true/>' \
+                '  <key>teamID</key>' \
+                "  <string>${TEAM_ID}</string>" \
+                '  <key>uploadSymbols</key>' \
+                '  <true/>' \
+                '  <key>provisioningProfiles</key>' \
+                '  <dict>' \
+                "    <key>${BUNDLE_ID}</key>" \
+                "    <string>${UUID}</string>" \
+                '  </dict>' \
+                '</dict>' \
+                '</plist>' > "${out_file}"
+            }
+
+            write_manual_export_options "export" "${RUNNER_TEMP}/ExportOptions.plist"
+            if [[ "${upload_testflight}" == "true" ]]; then
+              write_manual_export_options "upload" "${RUNNER_TEMP}/ExportOptionsUpload.plist"
+            fi
+
+            {
+              echo "IOS_SIGNING_MODE=manual"
+              echo "IOS_TEAM_ID=${TEAM_ID}"
+              echo "IOS_SIGNING_IDENTITY=${signing_identity}"
+              echo "IOS_PROVISIONING_PROFILE_UUID=${UUID}"
+              echo "IOS_KEYCHAIN_PATH=${keychain_path}"
+            } >> "${GITHUB_ENV}"
+          elif [[ "${upload_testflight}" == "true" ]]; then
+            team_id="${APPLE_TEAM_ID:-LVCF4PVSY3}"
+            echo "Setting up App Store Connect cloud signing for Team ID ${team_id}..."
 
             printf '%s\n' \
               '<?xml version="1.0" encoding="UTF-8"?>' \
               '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
               '<plist version="1.0">' \
               '<dict>' \
+              '  <key>destination</key>' \
+              '  <string>upload</string>' \
+              '  <key>manageAppVersionAndBuildNumber</key>' \
+              '  <false/>' \
               '  <key>method</key>' \
-              '  <string>development</string>' \
+              '  <string>app-store-connect</string>' \
               '  <key>signingStyle</key>' \
-              '  <string>manual</string>' \
-              "  <key>teamID</key>" \
-              "  <string>${TEAM_ID}</string>" \
-              '  <key>provisioningProfiles</key>' \
-              '  <dict>' \
-              "    <key>${BUNDLE_ID}</key>" \
-              "    <string>${UUID}</string>" \
-              '  </dict>' \
+              '  <string>automatic</string>' \
+              '  <key>stripSwiftSymbols</key>' \
+              '  <true/>' \
+              '  <key>teamID</key>' \
+              "  <string>${team_id}</string>" \
+              '  <key>uploadSymbols</key>' \
+              '  <true/>' \
               '</dict>' \
-              '</plist>' > "${RUNNER_TEMP}/ExportOptions.plist"
+              '</plist>' > "${RUNNER_TEMP}/ExportOptionsUpload.plist"
 
             {
-              echo "SIGN_IOS=true"
-              echo "IOS_TEAM_ID=${TEAM_ID}"
-              echo "IOS_PROVISIONING_PROFILE_UUID=${UUID}"
+              echo "IOS_SIGNING_MODE=cloud"
+              echo "IOS_TEAM_ID=${team_id}"
             } >> "${GITHUB_ENV}"
           else
-            echo "iOS signing secrets not fully provided. Building unsigned IPA."
-            echo "SIGN_IOS=false" >> "${GITHUB_ENV}"
+            echo "iOS signing and App Store Connect secrets not provided. Building unsigned IPA."
+            echo "IOS_SIGNING_MODE=unsigned" >> "${GITHUB_ENV}"
           fi
-        env:
-          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
 
       - name: Build and package iOS app
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_AUTH_DOMAIN: ${{ secrets.FIREBASE_AUTH_DOMAIN }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET }}
+          FIREBASE_FUNCTIONS_REGION: ${{ secrets.FIREBASE_FUNCTIONS_REGION }}
+          BASIL_GOOGLE_WEB_CLIENT_ID: ${{ secrets.BASIL_GOOGLE_WEB_CLIENT_ID }}
+          BASIL_GOOGLE_WEB_CLIENT_SECRET: ${{ secrets.BASIL_GOOGLE_WEB_CLIENT_SECRET }}
+          BASIL_GOOGLE_IOS_CLIENT_ID: ${{ secrets.BASIL_GOOGLE_IOS_CLIENT_ID }}
         run: |
           set -euo pipefail
 
-          package_unsigned_ipa() {
-            echo "Building unsigned iOS app..."
-            xcodebuild \
-              -project iosApp/iosApp.xcodeproj \
-              -scheme iosApp \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath "${RUNNER_TEMP}/ios-release-derived" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              clean build
-
-            app_path="$(find "${RUNNER_TEMP}/ios-release-derived/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
-            if [[ -z "${app_path}" ]]; then
-              echo "::error::Could not find built iOS app"
+          package_app_as_ipa() {
+            local app_path="$1"
+            if [[ -z "${app_path}" || ! -d "${app_path}" ]]; then
+              echo "::error::Could not find built iOS .app bundle"
               exit 1
             fi
             mkdir -p Payload release-artifacts
@@ -667,47 +820,111 @@ jobs:
             rm -rf Payload
           }
 
-          if [[ "${SIGN_IOS}" == "true" ]]; then
-            echo "Building signed iOS app..."
-            set +e
+          if [[ "${IOS_SIGNING_MODE}" == "manual" ]]; then
+            echo "Archiving manually signed iOS app (${IOS_MARKETING_VERSION} / build ${IOS_BUILD_NUMBER})..."
             xcodebuild \
               -project iosApp/iosApp.xcodeproj \
               -scheme iosApp \
               -configuration Release \
               -sdk iphoneos \
+              -destination "generic/platform=iOS" \
               -derivedDataPath "${RUNNER_TEMP}/ios-release-derived" \
               -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
+              MARKETING_VERSION="${IOS_MARKETING_VERSION}" \
+              CURRENT_PROJECT_VERSION="${IOS_BUILD_NUMBER}" \
               DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
-              PROVISIONING_PROFILE_SPECIFIER="${IOS_PROVISIONING_PROFILE_UUID}" \
               CODE_SIGN_STYLE="Manual" \
+              CODE_SIGN_IDENTITY="${IOS_SIGNING_IDENTITY}" \
+              PROVISIONING_PROFILE_SPECIFIER="${IOS_PROVISIONING_PROFILE_UUID}" \
               archive
-            archive_status=$?
 
-            if [[ "${archive_status}" -eq 0 ]]; then
-              xcodebuild -exportArchive \
-                -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
-                -exportPath "${RUNNER_TEMP}/exported" \
-                -exportOptionsPlist "${RUNNER_TEMP}/ExportOptions.plist"
-              export_status=$?
-            else
-              export_status=1
-            fi
-            set -e
+            echo "Exporting signed iOS IPA..."
+            xcodebuild -exportArchive \
+              -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
+              -exportPath "${RUNNER_TEMP}/exported" \
+              -exportOptionsPlist "${RUNNER_TEMP}/ExportOptions.plist"
 
-            if [[ "${archive_status}" -eq 0 && "${export_status}" -eq 0 ]]; then
-              ipa_path="$(find "${RUNNER_TEMP}/exported" -name '*.ipa' -print -quit)"
-              if [[ -z "${ipa_path}" ]]; then
-                echo "::error::Could not find exported IPA file"
-                exit 1
-              fi
-              mkdir -p release-artifacts
-              cp "${ipa_path}" "release-artifacts/Basil-${VERSION}.ipa"
-            else
-              echo "::warning::Signed iOS archive/export failed (check IOS_CERTIFICATE_BASE64 matches IOS_PROVISIONING_PROFILE_BASE64). Building unsigned IPA."
-              package_unsigned_ipa
+            ipa_path="$(find "${RUNNER_TEMP}/exported" -name '*.ipa' -print -quit)"
+            if [[ -z "${ipa_path}" ]]; then
+              echo "::error::Could not find exported IPA file"
+              exit 1
             fi
+            mkdir -p release-artifacts
+            cp "${ipa_path}" "release-artifacts/Basil-${VERSION}.ipa"
+          elif [[ "${IOS_SIGNING_MODE}" == "cloud" ]]; then
+            echo "Archiving iOS app for App Store Connect cloud signing (${IOS_MARKETING_VERSION} / build ${IOS_BUILD_NUMBER})..."
+            xcodebuild \
+              -project iosApp/iosApp.xcodeproj \
+              -scheme iosApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath "${RUNNER_TEMP}/ios-release-derived" \
+              -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
+              MARKETING_VERSION="${IOS_MARKETING_VERSION}" \
+              CURRENT_PROJECT_VERSION="${IOS_BUILD_NUMBER}" \
+              DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              archive
+
+            app_path="$(find "${RUNNER_TEMP}/iosApp.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+            package_app_as_ipa "${app_path}"
           else
-            package_unsigned_ipa
+            echo "Building unsigned iOS app (${IOS_MARKETING_VERSION} / build ${IOS_BUILD_NUMBER})..."
+            xcodebuild \
+              -project iosApp/iosApp.xcodeproj \
+              -scheme iosApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath "${RUNNER_TEMP}/ios-release-derived" \
+              MARKETING_VERSION="${IOS_MARKETING_VERSION}" \
+              CURRENT_PROJECT_VERSION="${IOS_BUILD_NUMBER}" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              clean build
+
+            app_path="$(find "${RUNNER_TEMP}/ios-release-derived/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
+            package_app_as_ipa "${app_path}"
+          fi
+
+      - name: Upload iOS build to TestFlight
+        if: env.UPLOAD_TESTFLIGHT == 'true'
+        shell: bash
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "Uploading Basil ${IOS_MARKETING_VERSION} (build ${IOS_BUILD_NUMBER}) to TestFlight..."
+          if [[ "${IOS_SIGNING_MODE}" == "cloud" ]]; then
+            xcodebuild -exportArchive \
+              -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
+              -exportOptionsPlist "${RUNNER_TEMP}/ExportOptionsUpload.plist" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "${ASC_KEY_PATH}" \
+              -authenticationKeyID "${APP_STORE_CONNECT_API_KEY_ID}" \
+              -authenticationKeyIssuerID "${APP_STORE_CONNECT_API_ISSUER_ID}"
+          else
+            xcodebuild -exportArchive \
+              -archivePath "${RUNNER_TEMP}/iosApp.xcarchive" \
+              -exportOptionsPlist "${RUNNER_TEMP}/ExportOptionsUpload.plist" \
+              -authenticationKeyPath "${ASC_KEY_PATH}" \
+              -authenticationKeyID "${APP_STORE_CONNECT_API_KEY_ID}" \
+              -authenticationKeyIssuerID "${APP_STORE_CONNECT_API_ISSUER_ID}"
+          fi
+
+      - name: Clean up iOS signing credentials
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${IOS_KEYCHAIN_PATH:-}" && -f "${IOS_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${IOS_KEYCHAIN_PATH}" || true
+          fi
+          if [[ -n "${ASC_KEY_PATH:-}" && -f "${ASC_KEY_PATH}" ]]; then
+            rm -f "${ASC_KEY_PATH}"
           fi
 
       - name: Upload iOS artifacts
