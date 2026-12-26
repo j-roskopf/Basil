@@ -51,7 +51,11 @@ export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$PATH"
 
 cd "$SRCROOT/.."
-./gradlew :composeApp:embedAndSignAppleFrameworkForXcode
+if [ "${CI:-}" = "true" ]; then
+  ./gradlew :composeApp:embedAndSignAppleFrameworkForXcode --no-daemon
+else
+  ./gradlew :composeApp:embedAndSignAppleFrameworkForXcode
+fi
 
 SCHEME_FILE="$SRCROOT/../core/platform/build/generated/basilConfig/ios-oauth-url-scheme.txt"
 INFO_PLIST="$SRCROOT/iosApp/Info.plist"

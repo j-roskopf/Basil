@@ -112,7 +112,7 @@ Optional (recommended — avoids relying on defaults in `generateBasilConfig`):
 | `BASIL_GOOGLE_WEB_CLIENT_SECRET` | Desktop/wasm OAuth code exchange (see security note below) |
 | `GOOGLE_SERVICES_JSON_B64` | Base64-encoded `androidApp/google-services.json` from Firebase (recommended for release builds) |
 
-### Required for release tags (`v*`)
+### Required for release (`main` / `workflow_dispatch`)
 
 | Secret | Purpose |
 |--------|---------|
@@ -120,6 +120,26 @@ Optional (recommended — avoids relying on defaults in `generateBasilConfig`):
 | `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
 | `ANDROID_KEY_ALIAS` | Key alias |
 | `ANDROID_KEY_PASSWORD` | Key password |
+
+### Required for iOS TestFlight distribution
+
+See [docs/ios-testflight.md](ios-testflight.md) for the full Apple Developer / App Store Connect setup walkthrough.
+
+| Secret | Purpose |
+|--------|---------|
+| `APP_STORE_CONNECT_API_KEY_BASE64` | Base64-encoded `.p8` App Store Connect API private key |
+| `APP_STORE_CONNECT_API_KEY_ID` | App Store Connect API Key ID |
+| `APP_STORE_CONNECT_API_ISSUER_ID` | App Store Connect API Issuer ID |
+| `GOOGLE_SERVICE_INFO_PLIST_BASE64` | Base64-encoded `iosApp/iosApp/GoogleService-Info.plist` (recommended for Google Sign-In) |
+
+Optional (for manual iOS signing instead of Apple Cloud Managed Signing):
+
+| Secret | Purpose |
+|--------|---------|
+| `IOS_CERTIFICATE_BASE64` | Base64-encoded **Apple Distribution** `.p12` certificate |
+| `IOS_CERTIFICATE_PASSWORD` | `.p12` export password |
+| `IOS_PROVISIONING_PROFILE_BASE64` | Base64-encoded **App Store Connect** distribution `.mobileprovision` for `com.joetr.basil` |
+| `APPLE_TEAM_ID` | Override default Apple Developer Team ID (`LVCF4PVSY3`) |
 
 Plus the Firebase/Google secrets above for signed release builds that embed config.
 
