@@ -141,6 +141,8 @@ Optional (for manual iOS signing instead of Apple Cloud Managed Signing):
 | `IOS_PROVISIONING_PROFILE_BASE64` | Base64-encoded **App Store Connect** distribution `.mobileprovision` for `com.joetr.basil` |
 | `APPLE_TEAM_ID` | Override default Apple Developer Team ID (`LVCF4PVSY3`) |
 
+If `IOS_CERTIFICATE_BASE64` / `IOS_PROVISIONING_PROFILE_BASE64` are set, they take precedence over cloud signing. Remove old development/Ad Hoc signing secrets, or replace them with an Apple Distribution certificate and App Store Connect distribution profile, when using TestFlight with an App Store Connect API key.
+
 Plus the Firebase/Google secrets above for signed release builds that embed config.
 
 ### Desktop signing (optional, deferred)
